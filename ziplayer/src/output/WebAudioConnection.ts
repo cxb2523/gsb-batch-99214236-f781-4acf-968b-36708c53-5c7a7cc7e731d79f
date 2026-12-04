@@ -18,6 +18,8 @@ export const WEB_AUDIO_MAX_MESSAGE_BYTES = 1024 * 1024;
 export const WEB_AUDIO_OPUS_CODEC_ID = 0;
 export const WEB_AUDIO_OPUS_SAMPLE_RATE_HZ = 48_000;
 export const WEB_AUDIO_OPUS_CHANNELS = 2;
+export const WEB_AUDIO_OPUS_FRAME_DURATION_MS = 20;
+export const WEB_AUDIO_OPUS_FRAME_DURATION_US = 20_000n;
 export const DEFAULT_MAX_BUFFERED_BYTES = 256 * 1024;
 export const DEFAULT_MAX_QUEUED_PACKETS = 50; // 50 * 20ms = 1s of audio
 
@@ -53,6 +55,25 @@ export interface WebAudioConnectionOptions {
 export interface WebAudioConnectionState {
 	status: VoiceConnectionStatus;
 	subscription?: PlayerSubscription;
+}
+
+/**
+ * Continuity anchor of the frame stream delivered to one socket. Sent inside `audio:config`
+ * (`streamStartSequence` / `streamStartTimestampUs`) when the socket attaches, so a reconnecting
+ * browser listener knows exactly which sequence and media timestamp the first frame it receives
+ * must carry, even though the global counters kept counting while it was disconnected.
+ */
+export interface SocketStreamState {
+	/** Sequence of the next frame the socket is entitled to receive (uint32, wraps at 2^32). */
+	nextSequence: number;
+	/** Media timestamp in microseconds that the next frame for this socket must carry. */
+	nextTimestampUs: bigint;
+	/** Sequence of the last frame handed to the socket; null until the first one is delivered. */
+	lastSequence: number | null;
+	/** Media timestamp of the last frame handed to the socket; null until the first one is delivered. */
+	lastTimestampUs: bigint | null;
+	/** Number of frames skipped because they violated the per-socket monotonicity contract. */
+	protocolViolations: number;
 }
 
 /**
@@ -173,7 +194,11 @@ export class WebAudioConnection extends EventEmitter {
 
 	private readonly sockets = new Set<WebSocketLike>();
 	private readonly socketCleanups = new Map<WebSocketLike, () => void>();
-	private readonly socketQueues = new Map<WebSocketLike, Array<{ frame: Buffer; sequence: number; size: number }>>();
+	private readonly socketQueues = new Map<
+		WebSocketLike,
+		Array<{ frame: Buffer; sequence: number; timestampUs: bigint; size: number }>
+	>();
+	private readonly socketStreamStates = new Map<WebSocketLike, SocketStreamState>();
 
 	private pendingPacket: Buffer | null = null;
 	private sequence = 0;
@@ -255,17 +280,31 @@ export class WebAudioConnection extends EventEmitter {
 		if (this.sockets.has(socket)) return;
 		this.sockets.add(socket);
 		this.socketQueues.set(socket, []);
+		// The anchor points at the next frame the global stream will produce: the socket is told, via
+		// audio:config, that its first frame must carry this sequence/timestamp, and every frame handed
+		// to it afterwards must advance them monotonically.
+		this.socketStreamStates.set(socket, this.createSocketStreamState());
 
 		let configSent = false;
 		const sendConfigOnce = () => {
 			if (this.destroyed || configSent || socket.readyState !== 1) return;
 			configSent = true;
+			// A socket attached while CONNECTING could not receive any frame during the handshake.
+			// Re-anchor at open time so its first entitlement matches the current global stream instead
+			// of a stale attach-time position, and drop anything that accumulated for it meanwhile.
+			if (!hadBeenOpen) {
+				const queued = this.socketQueues.get(socket);
+				if (queued) queued.length = 0;
+				this.socketStreamStates.set(socket, this.createSocketStreamState());
+			}
 			this.sendConfigToSocket(socket);
 		};
 
+		let hadBeenOpen = socket.readyState === 1;
 		const onOpen = () => {
 			if (this.destroyed) return;
 			sendConfigOnce();
+			hadBeenOpen = true;
 			this.manuallyDisconnected = false;
 			this.updateState();
 		};
@@ -294,13 +333,26 @@ export class WebAudioConnection extends EventEmitter {
 		this.emit("socketAttach", socket);
 	}
 
+	private createSocketStreamState(): SocketStreamState {
+		return {
+			nextSequence: this.sequence >>> 0,
+			nextTimestampUs: this.mediaTimestampUs,
+			lastSequence: null,
+			lastTimestampUs: null,
+			protocolViolations: 0,
+		};
+	}
+
 	/**
 	 * Detach a WebSocket client or publisher socket.
 	 */
 	public detachSocket(socket: WebSocketLike): void {
 		if (!this.sockets.has(socket)) return;
 		this.sockets.delete(socket);
+		// A replaced/disconnected socket must keep no backlog: its queued frames are dropped with it and
+		// the dispatch loop can no longer reach the socket, so it never emits another frame.
 		this.socketQueues.delete(socket);
+		this.socketStreamStates.delete(socket);
 		const cleanup = this.socketCleanups.get(socket);
 		if (cleanup) {
 			cleanup();
@@ -308,6 +360,15 @@ export class WebAudioConnection extends EventEmitter {
 		}
 		this.updateState();
 		this.emit("socketDetach", socket);
+	}
+
+	/**
+	 * Continuity anchor handed to a socket in its audio:config message. Returns undefined for sockets
+	 * that are not attached to this connection.
+	 */
+	public getSocketStreamState(socket: WebSocketLike): SocketStreamState | undefined {
+		const state = this.socketStreamStates.get(socket);
+		return state ? { ...state } : undefined;
 	}
 
 	/**
@@ -360,18 +421,32 @@ export class WebAudioConnection extends EventEmitter {
 
 	/**
 	 * Resets sequence and media timestamp counters to 0 (e.g. for a new track or session generation).
+	 * Attached sockets are re-anchored to the fresh stream: their queues are discarded and their
+	 * continuity anchor restarts at 0/0, so the monotonicity contract survives the counter reset.
 	 */
 	public reset(): void {
 		this.sequence = 0;
 		this.mediaTimestampUs = 0n;
 		this.pendingPacket = null;
+		for (const socket of this.socketStreamStates.keys()) {
+			const queue = this.socketQueues.get(socket);
+			if (queue) queue.length = 0;
+			this.socketStreamStates.set(socket, this.createSocketStreamState());
+		}
 	}
 
 	/**
 	 * Drops every audio frame that is queued but not yet delivered (pending packet and per-socket
 	 * backlog) and tells listeners to discard what they already buffered. Call it whenever the audio
 	 * source changes abruptly (skip, stop, seek, resource reload) so stale frames of the previous
-	 * track are never heard before the new one. Sequence/timestamps keep counting, so there is no gap.
+	 * track are never heard before the new one. Sequence/timestamps keep counting, so there is no
+	 * ambiguity on the receiver side: the surviving frame sequence still validates against the anchor
+	 * from audio:config, and any hole is reported as a sequence gap instead of being spliced silently.
+	 *
+	 * Queues are cleared for every socket map entry, including sockets whose transport is not OPEN
+	 * (CONNECTING/CLOSING). Sockets that were already detached via detachSocket() carry no queue out
+	 * of this connection: their backlog is deleted with the map entry and the dispatch loop can no
+	 * longer reach them, so no stale frame can ever be delivered to a replaced/removed socket.
 	 */
 	public flush(reason = "manual"): void {
 		if (this.destroyed) return;
@@ -453,6 +528,52 @@ export class WebAudioConnection extends EventEmitter {
 	}
 
 	/**
+	 * Validates a frame against the per-socket continuity anchor advertised in audio:config.
+	 * A frame is acceptable only when its sequence is exactly the one the socket is entitled to next
+	 * (uint32 wraparound aware) and its media timestamp matches the accumulated 20ms frame duration.
+	 * Anything else means the socket would observe a duplicate, reorder or timestamp drift, so the
+	 * frame is rejected rather than silently spliced into the stream.
+	 */
+	private acceptFrameForSocket(socket: WebSocketLike, sequence: number, timestampUs: bigint): SocketStreamState | null {
+		const state = this.socketStreamStates.get(socket);
+		if (!state) return null;
+		const expectedSequence = state.nextSequence >>> 0;
+		if (sequence >>> 0 !== expectedSequence || timestampUs !== state.nextTimestampUs) {
+			state.protocolViolations++;
+			this.debugLogger?.(
+				`[WebAudioConnection] Rejected frame ${sequence}@${timestampUs}us for socket: expected ${expectedSequence}@${state.nextTimestampUs}us`,
+			);
+			this.emit("protocolViolation", {
+				socket,
+				sequence,
+				timestampUs,
+				expectedSequence,
+				expectedTimestampUs: state.nextTimestampUs,
+			});
+			return null;
+		}
+		return state;
+	}
+
+	/** Advances the entitlement anchor once an accepted frame is committed (sent or queued) for a socket. */
+	private markFrameCommitted(state: SocketStreamState, sequence: number, timestampUs: bigint): void {
+		state.lastSequence = sequence >>> 0;
+		state.lastTimestampUs = timestampUs;
+		state.nextSequence = (sequence + 1) >>> 0;
+		state.nextTimestampUs = timestampUs + WEB_AUDIO_OPUS_FRAME_DURATION_US;
+	}
+
+	/**
+	 * Advances the entitlement anchor past a frame the socket will never receive (backpressure drop).
+	 * The missing sequence stays detectable on the receiver side as a sequence gap instead of shifting
+	 * the anchor and silently splicing the next frame onto the previous one.
+	 */
+	private markFrameSkipped(state: SocketStreamState, sequence: number, timestampUs: bigint): void {
+		state.nextSequence = (sequence + 1) >>> 0;
+		state.nextTimestampUs = timestampUs + WEB_AUDIO_OPUS_FRAME_DURATION_US;
+	}
+
+	/**
 	 * Called by AudioPlayer._stepDispatch() roughly every 20ms to dispatch the prepared packet.
 	 * Completely non-blocking: never awaits or blocks AudioPlayer's 20ms scheduler cycle.
 	 */
@@ -470,17 +591,19 @@ export class WebAudioConnection extends EventEmitter {
 			return;
 		}
 
-		const durationMs = 20;
 		const seq = this.sequence;
 		this.sequence = (this.sequence + 1) >>> 0;
 		const timestampUs = this.mediaTimestampUs;
 
-		const durationUs = BigInt(Math.round(durationMs * 1000));
+		const durationUs = WEB_AUDIO_OPUS_FRAME_DURATION_US;
 		this.mediaTimestampUs += durationUs;
 
 		let encodedFrame: Buffer | null = null;
 
-		// Dispatch to all attached sockets
+		// Dispatch to all attached sockets. Each socket owns a continuity anchor (see
+		// acceptFrameForSocket): frames committed to it carry strictly monotonically increasing
+		// sequences and timestamps accumulated by the 20ms frame duration, starting at the anchor
+		// advertised in its audio:config message.
 		for (const socket of [...this.sockets]) {
 			if (socket.readyState !== 1 /* OPEN */) {
 				continue;
@@ -490,9 +613,17 @@ export class WebAudioConnection extends EventEmitter {
 				encodedFrame = encodeWebAudioOpusFrame(packet, seq, timestampUs);
 			}
 
+			const streamState = this.acceptFrameForSocket(socket, seq, timestampUs);
+			if (!streamState) {
+				// Out-of-contract frame for this socket: never send nor queue it. Other sockets and the
+				// Discord Voice side are unaffected.
+				continue;
+			}
+
 			const queue = this.socketQueues.get(socket) ?? [];
 
-			// First, drain any previously queued packets if socket buffer has capacity
+			// First, drain any previously queued packets if socket buffer has capacity. Queued frames
+			// already passed the anchor check when they were enqueued in FIFO order.
 			while (queue.length > 0) {
 				const next = queue[0];
 				const buffered = socket.bufferedAmount ?? 0;
@@ -521,6 +652,7 @@ export class WebAudioConnection extends EventEmitter {
 					socket.send(encodedFrame);
 					this.dispatchedPackets++;
 					this.dispatchedBytes += packet.length;
+					this.markFrameCommitted(streamState, seq, timestampUs);
 				} catch (err: any) {
 					this.debugLogger?.(`[WebAudioConnection] Error sending frame to socket: ${err?.message}`);
 					this.detachSocket(socket);
@@ -542,7 +674,8 @@ export class WebAudioConnection extends EventEmitter {
 							reason: "maxQueuedPackets exceeded (drop-oldest)",
 						});
 						this.emit("drop", { socket, sequence: dropped.sequence, bytes: dropped.size });
-						queue.push({ frame: encodedFrame, sequence: seq, size: packet.length });
+						queue.push({ frame: encodedFrame, sequence: seq, timestampUs, size: packet.length });
+						this.markFrameCommitted(streamState, seq, timestampUs);
 					} else if (this.dropPolicy === "disconnect") {
 						this.droppedPackets++;
 						this.droppedBytes += packet.length;
@@ -558,7 +691,9 @@ export class WebAudioConnection extends EventEmitter {
 						} catch {}
 						this.detachSocket(socket);
 					} else {
-						// drop-newest
+						// drop-newest: the frame is intentionally withheld, so the anchor records it as a
+						// hole. The receiver identifies the missing sequence via its audio:config anchor
+						// and the per-frame sequence gap instead of silently joining the surrounding audio.
 						this.droppedPackets++;
 						this.droppedBytes += packet.length;
 						this.debugLogger?.(
@@ -571,9 +706,11 @@ export class WebAudioConnection extends EventEmitter {
 							reason: "maxBufferedBytes or maxQueuedPackets exceeded (drop-newest)",
 						});
 						this.emit("drop", { socket, sequence: seq, bytes: packet.length });
+						this.markFrameSkipped(streamState, seq, timestampUs);
 					}
 				} else {
-					queue.push({ frame: encodedFrame, sequence: seq, size: packet.length });
+					queue.push({ frame: encodedFrame, sequence: seq, timestampUs, size: packet.length });
+					this.markFrameCommitted(streamState, seq, timestampUs);
 				}
 			}
 		}
@@ -645,6 +782,7 @@ export class WebAudioConnection extends EventEmitter {
 
 	private sendConfigToSocket(socket: WebSocketLike): void {
 		if (socket.readyState !== 1 /* OPEN */) return;
+		const anchor = this.socketStreamStates.get(socket) ?? this.createSocketStreamState();
 		const configMsg = JSON.stringify({
 			v: 1,
 			type: "audio:config",
@@ -653,6 +791,14 @@ export class WebAudioConnection extends EventEmitter {
 			codec: "opus",
 			sampleRateHz: WEB_AUDIO_OPUS_SAMPLE_RATE_HZ,
 			channels: WEB_AUDIO_OPUS_CHANNELS,
+			frameDurationMs: WEB_AUDIO_OPUS_FRAME_DURATION_MS,
+			// Continuity anchor: the first frame this socket receives must carry this sequence and
+			// media timestamp. Every subsequent frame advances the sequence by 1 (uint32 wraparound)
+			// and the timestamp by frameDurationMs, so a reconnecting listener can tell a continuous
+			// stream from a gap purely from protocol data.
+			streamStartSequence: anchor.nextSequence >>> 0,
+			streamStartTimestampUs: Number(anchor.nextTimestampUs),
+			streamStartTimestampMs: Number(anchor.nextTimestampUs / 1000n),
 		});
 		try {
 			socket.send(configMsg);

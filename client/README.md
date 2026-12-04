@@ -63,6 +63,24 @@ The `token` option is optional for gateways that do not require authentication; 
 authentication. The browser fills in `client.sessionId` when the next publisher sends `audio:config`. If a publisher is already
 active and you want to join that live stream, pass its `sessionId` instead. Call `disconnect()` to release browser resources.
 
+## Reconnect continuity
+
+ZI v1 publishers that support continuity include a stream anchor in every `audio:config` message:
+
+| Field                    | Meaning                                                                     |
+| ------------------------ | --------------------------------------------------------------------------- |
+| `frameDurationMs`        | Media duration of one Opus frame (`20`).                                    |
+| `streamStartSequence`    | Sequence number that the first frame received after this config must carry. |
+| `streamStartTimestampUs` | Media timestamp in microseconds that the first received frame must carry.   |
+| `streamStartTimestampMs` | Millisecond variant of the anchor, for environments without BigInt.         |
+
+When the WebSocket reconnects, the publisher's global counters have kept counting, so the anchor points at the current live
+position instead of restarting at zero. The client adopts it on every `audio:config` and then expects each frame's sequence to
+advance by one and its timestamp to advance by exactly `frameDurationMs`. Frames produced while disconnected are not replayed; the
+anchor jumping past the client's previous expectation is how the missed range is identified, and any later hole raises a
+`sequencegap` event. A timestamp that does not match the accumulated frame duration raises `timestampgap`, so a stream restart or
+drift is never spliced silently. Configs without these fields (older publishers) are still accepted and default to a `0/0` anchor.
+
 ## Control messages
 
 Besides `audio:config` and Opus frames, the publisher may send JSON control messages (all carry `v: 1` and the `sessionId`):
@@ -77,16 +95,17 @@ Besides `audio:config` and Opus frames, the publisher may send JSON control mess
 
 `WebAudioClient` is an `EventTarget`:
 
-| Event         | `event.detail`                                                                         |
-| ------------- | -------------------------------------------------------------------------------------- |
-| `connected`   | `{ sessionId, nextPublisher }`, emitted when the WebSocket opens                       |
-| `config`      | Validated publisher audio configuration (`codec: "opus"`)                              |
-| `pcm`         | `{ sequence, timestampMs, samples, peak, payload, sequenceGap, codec }` for each frame |
-| `statechange` | `{ state, previousState }`                                                             |
-| `sequencegap` | `{ expectedSequence, receivedSequence }` when a frame is lost                          |
-| `control`     | An unrecognized, versioned publisher control message                                   |
-| `error`       | `{ error }`                                                                            |
-| `close`       | `{ code, reason }` for a remote WebSocket close                                        |
+| Event          | `event.detail`                                                                                         |
+| -------------- | ------------------------------------------------------------------------------------------------------ |
+| `connected`    | `{ sessionId, nextPublisher }`, emitted when the WebSocket opens                                       |
+| `config`       | Validated publisher audio configuration (`codec: "opus"`)                                              |
+| `pcm`          | `{ sequence, timestampMs, samples, peak, payload, sequenceGap, codec }` for each frame                 |
+| `statechange`  | `{ state, previousState }`                                                                             |
+| `sequencegap`  | `{ expectedSequence, receivedSequence }` when a frame is lost                                          |
+| `timestampgap` | `{ expectedTimestampUs, receivedTimestampUs }` when timestamps stop accumulating by the frame duration |
+| `control`      | An unrecognized, versioned publisher control message                                                   |
+| `error`        | `{ error }`                                                                                            |
+| `close`        | `{ code, reason }` for a remote WebSocket close                                                        |
 
 `payload` is the original Opus packet, excluding its 16-byte protocol header. `samples` is the locally decoded, interleaved stereo
 Float32 data normalized to `[-1, 1]`. The client transfers that Float32 buffer to its AudioWorklet after dispatching the event;

@@ -1,9 +1,15 @@
 export const WEB_AUDIO_PROTOCOL_VERSION = 1;
 export const WEB_AUDIO_SAMPLE_RATE_HZ = 48_000;
 export const WEB_AUDIO_CHANNELS = 2;
+export const WEB_AUDIO_FRAME_DURATION_MS = 20;
+export const WEB_AUDIO_FRAME_DURATION_US = 20_000n;
 export const WEB_AUDIO_FRAME_HEADER_BYTES = 16;
 export const WEB_AUDIO_MAX_MESSAGE_BYTES = 1024 * 1024;
 export const MAX_PENDING_OPUS_FRAMES = 100;
+
+function isUint32(value) {
+	return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
 
 export function parseAudioConfig(message, expectedSessionId) {
 	const config = typeof message === "string" ? JSON.parse(message) : message;
@@ -29,12 +35,39 @@ export function parseAudioConfig(message, expectedSessionId) {
 		) {
 			throw new Error("Publisher sent an unsupported Opus configuration");
 		}
+		// Continuity anchor (additive v1 fields; older publishers simply omit them).
+		if (config.streamStartSequence !== undefined && !isUint32(config.streamStartSequence)) {
+			throw new Error("Publisher sent an invalid stream start sequence");
+		}
+		if (
+			config.streamStartTimestampUs !== undefined &&
+			(!Number.isFinite(config.streamStartTimestampUs) || config.streamStartTimestampUs < 0)
+		) {
+			throw new Error("Publisher sent an invalid stream start timestamp");
+		}
+		if (
+			config.streamStartTimestampMs !== undefined &&
+			(!Number.isFinite(config.streamStartTimestampMs) || config.streamStartTimestampMs < 0)
+		) {
+			throw new Error("Publisher sent an invalid stream start timestamp");
+		}
+		if (config.frameDurationMs !== undefined && (!Number.isFinite(config.frameDurationMs) || config.frameDurationMs <= 0)) {
+			throw new Error("Publisher sent an invalid frame duration");
+		}
+		const streamStartSequence = config.streamStartSequence ?? 0;
+		const streamStartTimestampUs =
+			config.streamStartTimestampUs !== undefined ? BigInt(Math.round(config.streamStartTimestampUs))
+			: config.streamStartTimestampMs !== undefined ? BigInt(Math.round(config.streamStartTimestampMs * 1000))
+			: 0n;
 		return {
 			...config,
 			protocolVersion,
 			codec: "opus",
 			sampleRateHz: config.sampleRateHz ?? WEB_AUDIO_SAMPLE_RATE_HZ,
 			channels: config.channels ?? WEB_AUDIO_CHANNELS,
+			frameDurationMs: config.frameDurationMs ?? WEB_AUDIO_FRAME_DURATION_MS,
+			streamStartSequence,
+			streamStartTimestampUs,
 		};
 	}
 	throw new Error(`Publisher sent an unsupported audio configuration: codec "${config.codec}"`);
@@ -455,6 +488,7 @@ export class WebAudioClient extends EventTarget {
 		this.sessionId = null;
 		this.config = null;
 		this.expectedSequence = null;
+		this.expectedTimestampUs = null;
 		this.acceptNextSession = false;
 		this.state = "disconnected";
 	}
@@ -525,6 +559,7 @@ export class WebAudioClient extends EventTarget {
 		}
 		this.config = null;
 		this.expectedSequence = null;
+		this.expectedTimestampUs = null;
 		this.acceptNextSession = false;
 		this.opusDecoderGeneration++;
 		this.opusDecoder?.free();
@@ -554,6 +589,7 @@ export class WebAudioClient extends EventTarget {
 		this.sessionId = nextPublisher ? null : sessionId;
 		this.config = null;
 		this.expectedSequence = null;
+		this.expectedTimestampUs = null;
 		this.acceptNextSession = nextPublisher;
 		this.setState("connecting");
 
@@ -664,6 +700,7 @@ export class WebAudioClient extends EventTarget {
 		this.detachSocket(socket);
 		this.config = null;
 		this.expectedSequence = null;
+		this.expectedTimestampUs = null;
 		this.acceptNextSession = false;
 		this.opusDecoderGeneration++;
 		if (socket && socket.readyState < 2) socket.close(1000, "Listener disconnected");
@@ -786,7 +823,11 @@ export class WebAudioClient extends EventTarget {
 			this.sessionId = config.sessionId;
 			this.acceptNextSession = false;
 			this.config = config;
-			this.expectedSequence = null;
+			// Adopt the continuity anchor: the next Opus frame must carry this sequence and media
+			// timestamp, so a reconnecting client validates the resumed stream instead of guessing
+			// whether the first frame is a continuation or a jump.
+			this.expectedSequence = config.streamStartSequence;
+			this.expectedTimestampUs = config.streamStartTimestampUs;
 			this.workletNode?.port.postMessage({ type: "flush" });
 			this.pendingOpusFrames = [];
 			const generation = ++this.opusDecoderGeneration;
@@ -864,7 +905,21 @@ export class WebAudioClient extends EventTarget {
 				receivedSequence: frame.sequence,
 			});
 		}
+		// Timestamp continuity: each 20ms frame must advance the media timestamp by exactly the frame
+		// duration from the anchor advertised in audio:config. A mismatch means frames were lost or the
+		// stream restarted; report it instead of silently splicing the audio.
+		const frameDurationUs = BigInt(Math.round((this.config.frameDurationMs ?? WEB_AUDIO_FRAME_DURATION_MS) * 1000));
+		const timestampGap = this.expectedTimestampUs !== null && frame.timestampUs !== this.expectedTimestampUs;
+		if (timestampGap) {
+			dispatchDetail(this, "timestampgap", {
+				expectedTimestampUs: this.expectedTimestampUs,
+				receivedTimestampUs: frame.timestampUs,
+			});
+		}
 		this.expectedSequence = (frame.sequence + 1) >>> 0;
+		// Re-anchor expectations on the frame actually received so the next comparison stays correct
+		// after a gap; uint32 sequence wraparound is handled by the unsigned shift above.
+		this.expectedTimestampUs = frame.timestampUs + frameDurationUs;
 		if (!this.opusDecoder) {
 			if (this.pendingOpusFrames.length >= MAX_PENDING_OPUS_FRAMES) {
 				this.pendingOpusFrames.shift();

@@ -519,6 +519,35 @@ or host it.
 it discards its per-socket backlog and sends a `playback:flush` control message, so listeners never hear leftover frames of the
 previous track. A track that ends by itself is left to play out. You can also call `webConnection.flush()` manually.
 
+#### Reconnect continuity
+
+The global frame sequence and media timestamp keep counting while a browser listener is disconnected. Each socket owns a
+continuity anchor that is delivered in its `audio:config` message when it attaches (including a socket that replaces a lost one):
+
+```json
+{
+	"v": 1,
+	"type": "audio:config",
+	"sessionId": "web-player",
+	"protocolVersion": 1,
+	"codec": "opus",
+	"sampleRateHz": 48000,
+	"channels": 2,
+	"frameDurationMs": 20,
+	"streamStartSequence": 1280,
+	"streamStartTimestampUs": 25600000,
+	"streamStartTimestampMs": 25600
+}
+```
+
+`streamStartSequence` / `streamStartTimestampUs` identify the exact first frame the socket is entitled to receive. Every frame
+delivered to that socket afterwards carries a sequence exactly one higher (uint32 wraparound included) and a media timestamp
+exactly `frameDurationMs` higher, so the receiver can verify continuity from protocol data alone. Frames produced while the socket
+was disconnected are not replayed: the anchor jumps ahead and the missing sequence range is observable as a gap instead of being
+silently spliced. Withheld frames from backpressure drops advance the anchor the same way. A detached or replaced socket has its
+queue and continuity state deleted immediately, can never receive another frame, and is excluded from flushes; the replacement
+socket gets a fresh anchor. Read a live socket's anchor with `webConnection.getSocketStreamState(socket)`.
+
 Install the browser receiver separately:
 
 ```bash

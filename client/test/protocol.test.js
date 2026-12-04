@@ -20,7 +20,12 @@ const config = {
 };
 
 test("audio configuration validation accepts Opus and rejects PCM publishers", () => {
-	assert.deepEqual(parseAudioConfig(config, "player-1"), config);
+	assert.deepEqual(parseAudioConfig(config, "player-1"), {
+		...config,
+		frameDurationMs: 20,
+		streamStartSequence: 0,
+		streamStartTimestampUs: 0n,
+	});
 	assert.throws(() => parseAudioConfig({ ...config, sampleRateHz: 44_100 }), /unsupported|mismatched/i);
 	assert.throws(() => parseAudioConfig(config, "another-player"), /unsupported|mismatched/i);
 	assert.throws(
@@ -122,7 +127,12 @@ test("WebAudioClient receives audio configuration sent immediately after WebSock
 
 	try {
 		await client.connect({ gatewayUrl: "ws://127.0.0.1:8080", sessionId: config.sessionId });
-		assert.deepEqual(client.config, config);
+		assert.deepEqual(client.config, {
+			...config,
+			frameDurationMs: 20,
+			streamStartSequence: 0,
+			streamStartTimestampUs: 0n,
+		});
 	} finally {
 		await client.disconnect();
 		if (originalAudioWorkletNode === undefined) delete globalThis.AudioWorkletNode;

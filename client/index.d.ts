@@ -1,6 +1,7 @@
 export declare const WEB_AUDIO_PROTOCOL_VERSION: 1;
 export declare const WEB_AUDIO_SAMPLE_RATE_HZ: 48000;
 export declare const WEB_AUDIO_CHANNELS: 2;
+export declare const WEB_AUDIO_FRAME_DURATION_MS: 20;
 export declare const WEB_AUDIO_FRAME_HEADER_BYTES: 16;
 export declare const WEB_AUDIO_MAX_MESSAGE_BYTES: 1048576;
 
@@ -12,6 +13,20 @@ export interface WebAudioOpusConfig {
 	codec: "opus";
 	sampleRateHz?: number;
 	channels?: number;
+	/** Duration of one Opus frame in milliseconds (20 for the ZI v1 stream). */
+	frameDurationMs?: number;
+	/**
+	 * Continuity anchor: sequence number that the first frame received after this config must carry.
+	 * Present for ZI v1 publishers that support reconnect continuity; older publishers omit it.
+	 */
+	streamStartSequence?: number;
+	/**
+	 * Continuity anchor: media timestamp in microseconds that the first received frame must carry.
+	 * Present for ZI v1 publishers that support reconnect continuity; older publishers omit it.
+	 */
+	streamStartTimestampUs?: number;
+	/** Millisecond variant of `streamStartTimestampUs`, kept for environments without BigInt. */
+	streamStartTimestampMs?: number;
 }
 
 export type WebAudioConfig = WebAudioOpusConfig;
@@ -174,6 +189,7 @@ export interface WebAudioClientEventMap {
 	opus: CustomEvent<DecodedOpusFrame>;
 	statechange: CustomEvent<{ state: WebAudioClientState; previousState: WebAudioClientState }>;
 	sequencegap: CustomEvent<{ expectedSequence: number; receivedSequence: number }>;
+	timestampgap: CustomEvent<{ expectedTimestampUs: bigint; receivedTimestampUs: bigint }>;
 	control: CustomEvent<Record<string, unknown>>;
 	error: CustomEvent<{ error: Error }>;
 	close: CustomEvent<{ code: number; reason: string }>;

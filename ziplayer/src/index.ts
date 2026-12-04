@@ -39,6 +39,7 @@ export {
 	WEB_AUDIO_OPUS_SAMPLE_RATE_HZ,
 	WEB_AUDIO_OPUS_CHANNELS,
 	WEB_AUDIO_OPUS_CODEC_ID,
+	WEB_AUDIO_OPUS_FRAME_DURATION_MS,
 	WEB_AUDIO_MAX_MESSAGE_BYTES,
 	DEFAULT_MAX_BUFFERED_BYTES,
 	DEFAULT_MAX_QUEUED_PACKETS,
@@ -48,6 +49,7 @@ export type {
 	WebAudioConnectionStats,
 	WebAudioConnectionState,
 	WebSocketLike,
+	SocketStreamState,
 } from "./output/WebAudioConnection";
 export {
 	createOpusAudioResource,
