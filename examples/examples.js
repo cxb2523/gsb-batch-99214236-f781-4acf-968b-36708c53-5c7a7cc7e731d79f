@@ -9,6 +9,7 @@ import MediaStreamSourceExample from './media-stream.js';
 import Mutation from './mutation.js';
 import GainMatrixExample from './gain-matrix.js';
 import CustomNodeExample from './custom-nodes.js';
+import SourceLifecycleExample from './source-lifecycle.js';
 
 const examples = {
   'audio-worklet': <AudioWorkletExample/>,
@@ -20,6 +21,7 @@ const examples = {
   'mutation': <Mutation/>,
   'gain-matrix': <GainMatrixExample/>,
   'custom-node': <CustomNodeExample />,
+  'source-lifecycle': <SourceLifecycleExample />
 };
 
 export default examples;

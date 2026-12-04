@@ -19,28 +19,29 @@ export default class RBufferSource extends RScheduledSource {
   }
 
   instantiateNode() {
-    if (!this.node) {
-      this.node = this.context.audio.createBufferSource();
-      this.node.addEventListener('ended', this.onEnded);
+    // Always create a fresh AudioBufferSourceNode: a buffer source that has
+    // played to the end (or whose buffer prop changed) cannot be restarted
+    // or retargeted reliably. RScheduledSource.rebuildNode() tears down the
+    // previous node and guarantees the registry points at this new node.
+    this.node = this.context.audio.createBufferSource();
+    this.node.addEventListener('ended', this.onEnded);
 
-      this.context.nodes.set(this.props.identifier, this.node);
-    }
+    this.context.nodes.set(this.props.identifier, this.node);
 
     this.updateParams = this.updateParams.bind(this);
     this.updateParams(this.props);
   }
 
-  // we need to make a new AudioBufferSourceNode after playback ends
+  // Playback has ended: the base class rebuilds the node, updates the
+  // registry and reconnects in the correct order before notifying consumers.
   onEnded(e) {
     super.onEnded(e);
-    this.instantiateNode();
-    this.connectToAllDestinations(this.props.destination, this.node);
     if (this.props.onEnded) this.props.onEnded(e);
   }
 
   componentWillMount() {
     super.componentWillMount();
-    this.instantiateNode();
+    this.rebuildNode();
   }
 
   componentDidMount() {
@@ -49,6 +50,12 @@ export default class RBufferSource extends RScheduledSource {
   }
 
   shouldStartWithPropsChange(prevProps, currentProps) {
+    return prevProps.buffer !== currentProps.buffer;
+  }
+
+  shouldRebuildNodeOnPropsChange(prevProps, currentProps) {
+    // A new AudioBuffer requires a brand new source node; the base class
+    // rebuilds + reconnects before schedule() picks up the new buffer.
     return prevProps.buffer !== currentProps.buffer;
   }
 

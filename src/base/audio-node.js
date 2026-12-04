@@ -103,7 +103,15 @@ export default class RAudioNode extends RComponent {
   }
 
   componentWillUnmount() {
-    this.node.disconnect();
+    if (this.node) {
+      try {
+        this.node.disconnect();
+      } catch (e) {
+        console.warn(e); // eslint-disable-line no-console
+      }
+    }
+    // always drop the registry record so destroyed components cannot be
+    // resolved by the pipeline/split graph
     this.context.nodes.delete(this.props.identifier);
   }
 

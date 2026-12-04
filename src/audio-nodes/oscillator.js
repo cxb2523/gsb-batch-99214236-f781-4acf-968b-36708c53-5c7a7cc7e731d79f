@@ -18,21 +18,26 @@ export default class ROscillator extends RScheduledSource {
   }
 
   onEnded(e) {
+    // RScheduledSource.onEnded rebuilds the node, refreshes the registry and
+    // reconnects before the consumer callback runs, so replay triggered from
+    // onEnded always targets the live node.
     super.onEnded(e);
     if (this.props.onEnded) this.props.onEnded(e);
   }
 
   instantiateNode() {
-    if (!this.node || this.playbackScheduled === false) {
-      this.node = this.context.audio.createOscillator();
-      this.node.addEventListener('ended', this.onEnded);
+    // Always create a fresh oscillator: an OscillatorNode that has fired
+    // `ended` can never be started again. RScheduledSource.rebuildNode() is
+    // responsible for tearing down the previous node and updating the
+    // registry entry afterwards.
+    this.node = this.context.audio.createOscillator();
+    this.node.addEventListener('ended', this.onEnded);
 
-      if (this.props.periodicWave) {
-        this.node.setPeriodicWave(this.props.periodicWave);
-      }
-
-      this.context.nodes.set(this.props.identifier, this.node);
+    if (this.props.periodicWave) {
+      this.node.setPeriodicWave(this.props.periodicWave);
     }
+
+    this.context.nodes.set(this.props.identifier, this.node);
 
     this.updateParams = this.updateParams.bind(this);
     this.updateParams(this.props);
@@ -40,7 +45,7 @@ export default class ROscillator extends RScheduledSource {
 
   componentWillMount() {
     super.componentWillMount();
-    this.instantiateNode();
+    this.rebuildNode();
   }
 
   componentWillReceiveProps(nextProps) {
